@@ -303,6 +303,10 @@
   .bill-total{ margin-top:14px; padding:10px 12px; background:var(--accent-soft); border:1px solid var(--border); border-radius:10px; font-size:12.5px; display:flex; justify-content:space-between; gap:10px; flex-wrap:wrap; }
   .bill-total b{ font-family:'IBM Plex Mono',monospace; }
   .modal-actions{ display:flex; justify-content:flex-end; gap:8px; margin-top:16px; }
+  .cfg-in{ font:inherit; font-size:12.5px; border:1px solid var(--border); border-radius:8px; padding:6px 9px; width:100%; background:var(--surface); color:var(--ink); }
+  .cfg-in:focus{ outline:none; border-color:var(--accent); }
+  details.panel > summary{ cursor:pointer; font-weight:600; font-size:13.5px; }
+  .bill-count{ font-size:12.5px; color:var(--ink-soft); }
   #toast{
     position:fixed; left:50%; bottom:24px; transform:translateX(-50%); z-index:200;
     background:var(--ink); color:var(--surface); font-size:12.5px; padding:10px 16px; border-radius:10px;
@@ -372,6 +376,7 @@
     <button data-view="daily">Daily &amp; Manpower</button>
     <button data-view="contractors">Contractors &middot; Stitching</button>
     <button data-view="reco">Reco sheets</button>
+    <button data-view="billing">Billing sheet</button>
   </nav>
 </header>
 
@@ -482,7 +487,49 @@
     </div>
   </section>
 
+  <section class="view" id="view-billing">
+    <div class="section-head">
+      <h2>Billing sheet</h2>
+      <div class="hint">Tick the styles &rarr; get the contractor payment workbook (MAIN + PAYMENT) as Excel</div>
+    </div>
+    <div class="note-box" style="margin-top:0; margin-bottom:14px;">
+      <b>Quantities:</b> cutting &rarr; cutting qty &middot; stitching &rarr; sewing-out qty of each contractor &middot; finishing &rarr; QC qty &middot; Kaj &amp; Btn &rarr; Kaj&amp;Btn qty.
+      <b>Rates</b> come from the rates saved when bills were made; if one is missing you'll be asked for it once and it's saved.
+      <b>Commission</b> (18%) is set per contractor in the PAYMENT sheet &mdash; pre-filled for stitching contractors. Add DSD packing, set making, washcare etc. in the empty rows at the bottom of MAIN; advances go in the PAYMENT sheet.
+    </div>
+    <details class="panel" style="margin-bottom:14px;">
+      <summary>Cutting / finishing / Kaj &amp; Button contractors by location</summary>
+      <div id="billingCfg"></div>
+    </details>
+    <div class="filter-row" style="margin-bottom:10px;">
+      <input type="text" id="billingMonth" class="cfg-in" style="max-width:190px;" placeholder="Month, e.g. December 2026">
+      <span id="billingLocChips" style="display:contents;"></span>
+    </div>
+    <div class="filter-row">
+      <button class="mini-btn" id="billingGen">Generate billing sheet</button>
+      <button class="mini-btn ghost" id="billingSelVisible">Select visible</button>
+      <button class="mini-btn ghost" id="billingClear">Clear</button>
+      <span class="bill-count" id="billingCount"></span>
+      <input type="text" id="billingSearch" class="search-input" style="margin-left:auto;" placeholder="Search style, colour, category&hellip;">
+    </div>
+    <div class="table-wrap">
+      <table id="billingTable"></table>
+    </div>
+  </section>
+
 </div>
+</div>
+
+<div class="modal-ov" id="billingMissOverlay" hidden>
+  <form class="modal" id="billingMissForm" autocomplete="off">
+    <h3>A few things are missing</h3>
+    <div class="sub">Fill these once &mdash; they're saved and used from now on.</div>
+    <div class="bill-grid" id="billingMissBody"></div>
+    <div class="modal-actions">
+      <button type="button" class="mini-btn ghost" id="billingMissCancel">Cancel</button>
+      <button type="submit" class="mini-btn">Save &amp; generate</button>
+    </div>
+  </form>
 </div>
 
 <div id="toast" role="status" aria-live="polite"></div>
@@ -1639,10 +1686,11 @@ function openBillDialog(s){
   document.getElementById('bfQty').value = fmt(s.qcQty||0) + ' pcs' + ((s.qcQty||0)<=0 ? ' (no QC qty yet!)' : '');
   document.getElementById('bfItem').value = (s.category||'').toUpperCase();
   const saved = billLoadRates()[billKey(s)];
-  document.getElementById('bfCutting').value = saved ? saved.cutting : BILL_DEFAULTS.cutting;
-  document.getElementById('bfStitching').value = saved ? saved.stitching : '';
-  document.getElementById('bfFinishing').value = saved ? saved.finishing : BILL_DEFAULTS.finishing;
-  document.getElementById('bfThread').value = saved ? saved.thread : BILL_DEFAULTS.thread;
+  const pick = (v, d) => (saved && v!==undefined && v!==null && String(v)!=='') ? v : d;
+  document.getElementById('bfCutting').value = pick(saved && saved.cutting, BILL_DEFAULTS.cutting);
+  document.getElementById('bfStitching').value = pick(saved && saved.stitching, '');
+  document.getElementById('bfFinishing').value = pick(saved && saved.finishing, BILL_DEFAULTS.finishing);
+  document.getElementById('bfThread').value = pick(saved && saved.thread, BILL_DEFAULTS.thread);
   document.getElementById('bfSaved').textContent = saved
     ? `Rates loaded from the last bill saved for this style (${(()=>{ const d = new Date(/^\d+$/.test(String(saved.savedAt)) ? +saved.savedAt : saved.savedAt); return isNaN(d) ? String(saved.savedAt||'earlier') : d.toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'}); })()}${saved.billNo ? ', ' + saved.billNo : ''}).`
     : 'No saved rates for this style yet — what you enter here is remembered for next time.';
@@ -1675,6 +1723,365 @@ document.getElementById('billForm').addEventListener('submit', async (e)=>{
     console.error(err); showToast(err.message || String(err), true);
   }finally{ btn.disabled = false; btn.textContent = label; }
 });
+
+
+/* ============================================================
+   Billing sheet — contractor payment workbook
+   Pick styles -> lines are planned (cutting / stitching per contractor / finishing / Kaj&Btn),
+   missing rates or contractor names are asked for once and saved, then an .xlsx with live
+   formulas is built: MAIN (job lines + empty rows for small jobs) and PAYMENT (per contractor:
+   commission %, advances, net). Saved rates are the same ones the bill uses (Rates tab).
+   ============================================================ */
+const BILLING_COMM_STITCH = 0.18;
+const BILLING_CFG_DEFAULT = {
+  'UTM-I':  { cutting:'RAJKUMAR', finishing:'RAJESH',  kaj:'KAJ BUTTON UTM-1' },
+  'UTM-II': { cutting:'RAJKUMAR', finishing:'VIKASH',  kaj:'KAJ BUTTON UTM-2' },
+};
+const BILLING_MANUAL_ROWS = 80;
+let BILLING_SEL = new Set();
+let billingLoc = 'ALL';
+
+function escHtml(t){ return String(t==null?'':t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;'); }
+function locKey(l){
+  const t = (l||'').toUpperCase().replace(/[\s_]/g,'');
+  if(/^UTM-?(III|3)$/.test(t)) return 'UTM-III';
+  if(/^UTM-?(II|2)$/.test(t)) return 'UTM-II';
+  if(/^UTM-?(I|1)$/.test(t)) return 'UTM-I';
+  return (l||'Unassigned').toUpperCase().trim() || 'UNASSIGNED';
+}
+function styleKey(s){ return `${s.style}|${s.color}|${s.line}`; }
+
+/* Saved values live in the same store as bill rates. Config rows use key "CFG|<location>"
+   (cutting col = cutting contractor, stitching col = finishing contractor, finishing col = Kaj&Btn
+   contractor); Kaj&Btn rates use key "KB|<style>|<colour>" (cutting col = the rate). */
+function ratesPersist(key, style, color, f){
+  const rec = Object.assign({ cutting:'', stitching:'', finishing:'', thread:'', billNo:'' }, f, { savedAt: Date.now() });
+  try{ const all = JSON.parse(localStorage.getItem(BILL_RATES_KEY) || '{}') || {}; all[key] = rec; localStorage.setItem(BILL_RATES_KEY, JSON.stringify(all)); }catch(e){}
+  RATES_REMOTE[key] = rec;
+  if(!RATES_WEBAPP_URL) return 'local';
+  fetch(RATES_WEBAPP_URL, { method:'POST', mode:'no-cors', headers:{'Content-Type':'text/plain;charset=utf-8'},
+    body: JSON.stringify({ key, style, color, cutting:rec.cutting, stitching:rec.stitching, finishing:rec.finishing, thread:rec.thread, billNo:rec.billNo }) })
+    .catch(()=> showToast('Could not reach the Rates sheet — saved on this device only.', true));
+  return 'sheet';
+}
+function cfgGet(loc){
+  const d = BILLING_CFG_DEFAULT[loc] || { cutting:'', finishing:'', kaj:'' };
+  const rec = billLoadRates()['CFG|'+loc] || {};
+  const pick = (v, dv) => (v!==undefined && v!==null && String(v).trim()!=='') ? String(v).trim().toUpperCase() : dv;
+  return { cutting: pick(rec.cutting, d.cutting), finishing: pick(rec.stitching, d.finishing), kaj: pick(rec.finishing, d.kaj) };
+}
+function cfgSave(loc, c){ return ratesPersist('CFG|'+loc, 'CONFIG', loc, { cutting:c.cutting, stitching:c.finishing, finishing:c.kaj }); }
+function billingRate(s, stage){
+  const all = billLoadRates(), k = billKey(s);
+  const rec = stage==='kaj' ? all['KB|'+k] : all[k];
+  const n = rec ? parseFloat(stage==='kaj' ? rec.cutting : rec[stage]) : NaN;
+  if(n>0) return n;
+  if(stage==='stitching'){
+    // one stitching rate per style: reuse the rate saved for this style under any colour
+    const sn = (s.style||'').trim().toUpperCase();
+    for(const key of Object.keys(all)){
+      if(key.startsWith('CFG|') || key.startsWith('KB|')) continue;
+      if(key.split('|')[0].trim().toUpperCase()!==sn) continue;
+      const v = parseFloat(all[key] && all[key].stitching);
+      if(v>0) return v;
+    }
+  }
+  return null;
+}
+
+function billingPlan(sel){
+  const lines = [], missCfg = {}, missRates = {}, empty = [];
+  const needCfg = (loc, role)=>{ (missCfg[loc] = missCfg[loc] || new Set()).add(role); };
+  const needRate = (s, stage)=>{ const k = billKey(s); (missRates[k] = missRates[k] || { s, stages:new Set() }).stages.add(stage); };
+  sel.forEach(s=>{
+    const loc = locKey(s.line), cfg = cfgGet(loc), before = lines.length;
+    const label = `${s.style} - ${s.color} - ${s.category}`.toUpperCase().replace(/\s+/g,' ').trim();
+    const add = (work, contractor, qty, stage, l)=>{
+      const rate = billingRate(s, stage); if(rate===null) needRate(s, stage);
+      lines.push({ style:label, work, loc:l||loc, contractor, qty, rate });
+    };
+    if(s.cutting>0){ if(!cfg.cutting) needCfg(loc,'cutting'); add('CUTTING', cfg.cutting, s.cutting, 'cutting'); }
+    CONTRACTOR_ENTRIES
+      .filter(e=> styleMatches(e.style, s.style) && (!e.color || !s.color || e.color.toUpperCase()===s.color.toUpperCase()) && (locKey(e.line)===loc || e.line==='Unassigned') && e.sew>0)
+      .sort((a,b)=> a.name.localeCompare(b.name))
+      .forEach(e=> add('STITCHING', e.name.toUpperCase().replace(/\s+/g,' ').trim(), e.sew, 'stitching', locKey(e.line)));
+    if(s.qcQty>0){ if(!cfg.finishing) needCfg(loc,'finishing'); add('FINISHING', cfg.finishing, s.qcQty, 'finishing'); }
+    if(s.kajbtn>0){ if(!cfg.kaj) needCfg(loc,'kaj'); add('KAJ BUTTON', cfg.kaj, s.kajbtn, 'kaj'); }
+    if(lines.length===before) empty.push(`${s.style} ${s.color}`);
+  });
+  return { lines, missCfg, missRates, empty };
+}
+
+function billingAskMissing(plan){
+  return new Promise(resolve=>{
+    const roleLbl = { cutting:'Cutting contractor', finishing:'Finishing contractor', kaj:'Kaj & Button contractor' };
+    const stageLbl = { cutting:'cutting rate', stitching:'stitching rate', finishing:'finishing rate', kaj:'Kaj & Btn rate' };
+    const usual = { cutting:4, finishing:11 };
+    let html = '';
+    Object.keys(plan.missCfg).forEach(loc=> plan.missCfg[loc].forEach(role=>{
+      html += `<label class="full">${escHtml(loc)} — ${roleLbl[role]}<input type="text" data-cfg="${escHtml(loc)}|${role}" placeholder="name" required></label>`;
+    }));
+    Object.keys(plan.missRates).forEach(k=>{
+      const m = plan.missRates[k];
+      ['cutting','stitching','finishing','kaj'].filter(st=>m.stages.has(st)).forEach(st=>{
+        html += `<label class="full">${escHtml(m.s.style)} ${escHtml(m.s.color)} — ${stageLbl[st]}<input type="number" step="any" min="0.01" data-rate="${escHtml(k)}|${st}" ${usual[st]?`placeholder="usually ${usual[st]}"`:''} required></label>`;
+      });
+    });
+    const ov = document.getElementById('billingMissOverlay'), form = document.getElementById('billingMissForm');
+    document.getElementById('billingMissBody').innerHTML = html;
+    ov.hidden = false;
+    const first = form.querySelector('input'); if(first) first.focus();
+    const done = ok => { ov.hidden = true; form.onsubmit = null; document.getElementById('billingMissCancel').onclick = null; resolve(ok); };
+    document.getElementById('billingMissCancel').onclick = ()=> done(false);
+    form.onsubmit = (e)=>{
+      e.preventDefault();
+      const cfgNew = {};
+      form.querySelectorAll('input[data-cfg]').forEach(inp=>{
+        const [loc, role] = inp.dataset.cfg.split('|');
+        (cfgNew[loc] = cfgNew[loc] || cfgGet(loc))[role] = inp.value.trim().toUpperCase();
+      });
+      Object.keys(cfgNew).forEach(loc=> cfgSave(loc, cfgNew[loc]));
+      const byKey = {};
+      form.querySelectorAll('input[data-rate]').forEach(inp=>{
+        const idx = inp.dataset.rate.lastIndexOf('|'), k = inp.dataset.rate.slice(0, idx), st = inp.dataset.rate.slice(idx+1);
+        (byKey[k] = byKey[k] || {})[st] = parseFloat(inp.value);
+      });
+      Object.keys(byKey).forEach(k=>{
+        const s = plan.missRates[k].s, v = byKey[k], all = billLoadRates();
+        if(v.kaj!==undefined) ratesPersist('KB|'+k, s.style, s.color, { cutting:v.kaj });
+        const f = Object.assign({}, all[k] || {});
+        let touched = false;
+        ['cutting','stitching','finishing'].forEach(st=>{ if(v[st]!==undefined){ f[st] = v[st]; touched = true; } });
+        if(touched) ratesPersist(k, s.style, s.color, f);
+      });
+      done(true);
+    };
+  });
+}
+
+/* ---------- minimal .xlsx writer (inline strings, live formulas) ---------- */
+function xlCol(n){ let s=''; while(n>0){ const m=(n-1)%26; s=String.fromCharCode(65+m)+s; n=Math.floor((n-1)/26); } return s; }
+function xlEsc(t){ return String(t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g,''); }
+const XL_STYLES = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+<fonts count="6"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="14"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font><font><i/><sz val="10"/><color rgb="FF707C8C"/><name val="Calibri"/></font><font><b/><sz val="11"/><color rgb="FFB23B2E"/><name val="Calibri"/></font></fonts>
+<fills count="6"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill><fill><patternFill patternType="solid"><fgColor rgb="FF2B4C7E"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFFFF4CC"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFEEF1F4"/><bgColor indexed="64"/></patternFill></fill><fill><patternFill patternType="solid"><fgColor rgb="FFE4EAF3"/><bgColor indexed="64"/></patternFill></fill></fills>
+<borders count="2"><border><left/><right/><top/><bottom/><diagonal/></border><border><left style="thin"><color rgb="FFBFC7D1"/></left><right style="thin"><color rgb="FFBFC7D1"/></right><top style="thin"><color rgb="FFBFC7D1"/></top><bottom style="thin"><color rgb="FFBFC7D1"/></bottom><diagonal/></border></borders>
+<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+<cellXfs count="20">
+<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>
+<xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="3" fillId="2" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>
+<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" applyBorder="1"/>
+<xf numFmtId="3" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+<xf numFmtId="2" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="4" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+<xf numFmtId="9" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="3" fontId="0" fillId="3" borderId="1" xfId="0" applyNumberFormat="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="0" fontId="0" fillId="3" borderId="1" xfId="0" applyFill="1" applyBorder="1"/>
+<xf numFmtId="0" fontId="1" fillId="4" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="3" fontId="1" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="4" fontId="1" fillId="4" borderId="1" xfId="0" applyNumberFormat="1" applyFont="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="0" fontId="4" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="0" fontId="1" fillId="5" borderId="1" xfId="0" applyFont="1" applyFill="1" applyBorder="1"/>
+<xf numFmtId="9" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+<xf numFmtId="4" fontId="5" fillId="0" borderId="0" xfId="0" applyNumberFormat="1" applyFont="1"/>
+<xf numFmtId="0" fontId="5" fillId="0" borderId="0" xfId="0" applyFont="1"/>
+<xf numFmtId="2" fontId="0" fillId="0" borderId="1" xfId="0" applyNumberFormat="1" applyBorder="1"/>
+</cellXfs>
+<cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>`;
+const XS = { TITLE:1, HEAD:2, TXT:3, INT:4, RATE_IN:5, AMT:6, PCT_IN:7, INT_IN:8, TXT_IN:9, TOT_L:10, TOT_I:11, TOT_A:12, NOTE:13, BOLD:14, SEC:15, PCT:16, RED_N:17, RED_T:18, RATE:19 };
+function xlSheetXml(sh){
+  const rows = {}; let maxR = 1, maxC = 1;
+  sh.cells.forEach(c=>{ (rows[c.r] = rows[c.r] || []).push(c); maxR = Math.max(maxR, c.r); maxC = Math.max(maxC, c.c); });
+  const body = Object.keys(rows).map(Number).sort((a,b)=>a-b).map(r=>{
+    const cs = rows[r].sort((a,b)=>a.c-b.c).map(c=>{
+      const ref = xlCol(c.c)+r, sA = c.s ? ` s="${c.s}"` : '';
+      if(c.f!==undefined) return `<c r="${ref}"${sA}><f>${xlEsc(c.f)}</f></c>`;
+      if(c.v===undefined || c.v===null || c.v==='' || (typeof c.v==='number' && !isFinite(c.v))) return `<c r="${ref}"${sA}/>`;
+      if(typeof c.v==='number') return `<c r="${ref}"${sA}><v>${c.v}</v></c>`;
+      return `<c r="${ref}"${sA} t="inlineStr"><is><t xml:space="preserve">${xlEsc(c.v)}</t></is></c>`;
+    }).join('');
+    const ht = sh.heights && sh.heights[r] ? ` ht="${sh.heights[r]}" customHeight="1"` : '';
+    return `<row r="${r}"${ht}>${cs}</row>`;
+  }).join('');
+  const cols = sh.widths.map((w,i)=>`<col min="${i+1}" max="${i+1}" width="${w}" customWidth="1"/>`).join('');
+  const pane = sh.freezeRow ? `<pane ySplit="${sh.freezeRow}" topLeftCell="A${sh.freezeRow+1}" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A${sh.freezeRow+1}" sqref="A${sh.freezeRow+1}"/>` : '';
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><dimension ref="A1:${xlCol(maxC)}${maxR}"/><sheetViews><sheetView${sh.selected?' tabSelected="1"':''} workbookViewId="0">${pane}</sheetView></sheetViews><sheetFormatPr defaultRowHeight="15"/><cols>${cols}</cols><sheetData>${body}</sheetData><pageMargins left="0.5" right="0.5" top="0.75" bottom="0.75" header="0.3" footer="0.3"/></worksheet>`;
+}
+async function xlBuild(sheets){
+  if(typeof JSZip==='undefined') throw new Error("The Excel helper didn't load. Check your internet connection and refresh the page.");
+  const zip = new JSZip();
+  const o = { createFolders:false };
+  zip.file('[Content_Types].xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>${sheets.map((_,i)=>`<Override PartName="/xl/worksheets/sheet${i+1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('')}<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/></Types>`, o);
+  zip.file('_rels/.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`, o);
+  zip.file('xl/workbook.xml', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><bookViews><workbookView/></bookViews><sheets>${sheets.map((s,i)=>`<sheet name="${xlEsc(s.name)}" sheetId="${i+1}" r:id="rId${i+1}"/>`).join('')}</sheets><calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>`, o);
+  zip.file('xl/_rels/workbook.xml.rels', `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_,i)=>`<Relationship Id="rId${i+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i+1}.xml"/>`).join('')}<Relationship Id="rId${sheets.length+1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`, o);
+  zip.file('xl/styles.xml', XL_STYLES, o);
+  sheets.forEach((s,i)=> zip.file(`xl/worksheets/sheet${i+1}.xml`, xlSheetXml(s), o));
+  return zip.generateAsync({ type:'blob', mimeType:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', compression:'DEFLATE' });
+}
+
+async function buildBillingBlob(lines, monthLabel){
+  // ---- who goes in PAYMENT, and under which heading ----
+  const GROUPS = [ ['STITCHING','STITCHING CONTRACTORS'], ['KAJ BUTTON','KAJ & BUTTON'], ['CUTTING','CUTTING'], ['FINISHING','FINISHING'] ];
+  const nameGroup = new Map();
+  GROUPS.forEach(([work])=> lines.filter(l=>l.work===work && l.contractor).forEach(l=>{ if(!nameGroup.has(l.contractor)) nameGroup.set(l.contractor, work); }));
+  const SPARE = 3;
+  let pr = 5; const layout = [];
+  GROUPS.forEach(([work, title])=>{
+    const names = [...nameGroup.entries()].filter(([,g])=>g===work).map(([n])=>n).sort();
+    const g = { work, title, head:pr++, rows:[] };
+    names.forEach(n=> g.rows.push({ r:pr++, name:n }));
+    for(let i=0;i<SPARE;i++) g.rows.push({ r:pr++, name:'' });
+    g.total = pr++; pr++;
+    layout.push(g);
+  });
+  const grand = pr, checkRow = pr+2, pEnd = pr;
+  const mainFirst = 5, mainLast = 4 + lines.length + BILLING_MANUAL_ROWS;
+  const M = col => `MAIN!$${col}$${mainFirst}:$${col}$${mainLast}`;
+
+  // ---- MAIN ----
+  const main = { name:'MAIN', widths:[36,13,10,24,10,9,9,11,15,30], freezeRow:4, selected:true, cells:[], heights:{ 4:32 } };
+  const put = (sh, r, c, s, o)=> sh.cells.push(Object.assign({ r, c, s }, o));
+  put(main,1,1,XS.TITLE,{ v:`FACTORY BILLING SHEET — ${monthLabel||''}`.trim() });
+  put(main,2,1,XS.NOTE,{ v:'Yellow cells are inputs. Add small jobs (DSD packing, set making, washcare…) in the empty rows below the list: type style, work, contractor, qty and rate — commission and amount fill in by themselves.' });
+  put(main,3,1,XS.TOT_L,{ v:'TOTAL AMOUNT' }); for(let c=2;c<=8;c++) put(main,3,c,XS.TOT_L,{});
+  put(main,3,9,XS.TOT_A,{ f:`SUM(I${mainFirst}:I${mainLast})` });
+  ['STYLE','WORK','LOCATION','CONTRACTOR','QTY','RATE','COMM %','FINAL RATE','AMOUNT','REMARKS'].forEach((t,i)=> put(main,4,i+1,XS.HEAD,{ v:t }));
+  const mainRow = (r, l)=>{
+    put(main,r,1,l?XS.TXT:XS.TXT_IN,{ v:l?l.style:'' });
+    put(main,r,2,l?XS.TXT:XS.TXT_IN,{ v:l?l.work:'' });
+    put(main,r,3,l?XS.TXT:XS.TXT_IN,{ v:l?l.loc:'' });
+    put(main,r,4,l?XS.TXT:XS.TXT_IN,{ v:l?l.contractor:'' });
+    put(main,r,5,XS.INT_IN,{ v:l?l.qty:'' });
+    put(main,r,6,XS.RATE_IN,{ v:l&&l.rate!==null?l.rate:'' });
+    put(main,r,7,XS.PCT,{ f:`IFERROR(VLOOKUP(TRIM(D${r}),PAYMENT!$B$5:$C$${pEnd},2,FALSE),0)` });
+    put(main,r,8,XS.RATE,{ f:`F${r}*(1+G${r})` });
+    put(main,r,9,XS.AMT,{ f:`E${r}*H${r}` });
+    put(main,r,10,XS.TXT_IN,{ v:'' });
+  };
+  lines.forEach((l,i)=> mainRow(mainFirst+i, l));
+  for(let r=mainFirst+lines.length; r<=mainLast; r++) mainRow(r, null);
+
+  // ---- PAYMENT ----
+  const pay = { name:'PAYMENT', widths:[5,32,9,10,16,16,16,14,13,16], freezeRow:4, cells:[], heights:{ 4:32 } };
+  put(pay,1,1,XS.TITLE,{ v:`CONTRACTOR PAYMENT — ${monthLabel||''}`.trim() });
+  put(pay,2,1,XS.NOTE,{ v:'Enter advances in the yellow columns. Commission % is per contractor (used by MAIN). Net payment = actual payment − old advance − advance. Add extra contractor names in the spare rows.' });
+  ['SR','NAME','COMM %','QTY','MAIN WORK AMOUNT','SMALL JOBS / OTHERS','ACTUAL PAYMENT','OLD ADVANCE','ADVANCE','NET PAYMENT'].forEach((t,i)=> put(pay,4,i+1,XS.HEAD,{ v:t }));
+  layout.forEach(g=>{
+    put(pay,g.head,1,XS.SEC,{ v:g.title }); for(let c=2;c<=10;c++) put(pay,g.head,c,XS.SEC,{});
+    g.rows.forEach((x,i)=>{
+      const r = x.r, b = `$B${r}`;
+      put(pay,r,1,XS.TXT,{ v:i+1 });
+      put(pay,r,2,XS.TXT_IN,{ v:x.name });
+      put(pay,r,3,XS.PCT_IN,{ v: g.work==='STITCHING' ? BILLING_COMM_STITCH : 0 });
+      put(pay,r,4,XS.INT,{ f:`IF(${b}="",0,SUMIFS(${M('E')},${M('D')},${b},${M('B')},"${g.work}"))` });
+      put(pay,r,5,XS.AMT,{ f:`IF(${b}="",0,SUMIFS(${M('I')},${M('D')},${b},${M('B')},"${g.work}"))` });
+      put(pay,r,6,XS.AMT,{ f:`IF(${b}="",0,SUMIF(${M('D')},${b},${M('I')})-E${r})` });
+      put(pay,r,7,XS.AMT,{ f:`E${r}+F${r}` });
+      put(pay,r,8,XS.RATE_IN,{ v:'' });
+      put(pay,r,9,XS.RATE_IN,{ v:'' });
+      put(pay,r,10,XS.AMT,{ f:`G${r}-H${r}-I${r}` });
+    });
+    const a = g.rows[0].r, z = g.rows[g.rows.length-1].r;
+    put(pay,g.total,1,XS.TOT_L,{}); put(pay,g.total,2,XS.TOT_L,{ v:`${g.title} total` }); put(pay,g.total,3,XS.TOT_L,{});
+    put(pay,g.total,4,XS.TOT_I,{ f:`SUM(D${a}:D${z})` });
+    ['E','F','G','H','I','J'].forEach((L,i)=> put(pay,g.total,5+i,XS.TOT_A,{ f:`SUM(${L}${a}:${L}${z})` }));
+  });
+  put(pay,grand,1,XS.TOT_L,{}); put(pay,grand,2,XS.TOT_L,{ v:'GRAND TOTAL' }); put(pay,grand,3,XS.TOT_L,{});
+  put(pay,grand,4,XS.TOT_I,{ f:layout.map(g=>`D${g.total}`).join('+') });
+  ['E','F','G','H','I','J'].forEach((L,i)=> put(pay,grand,5+i,XS.TOT_A,{ f:layout.map(g=>`${L}${g.total}`).join('+') }));
+  put(pay,checkRow,2,XS.RED_T,{ v:'Not allocated (contractor name missing in the list above) — should be 0:' });
+  put(pay,checkRow,7,XS.RED_N,{ f:`ROUND(MAIN!I3-G${grand},2)` });
+  return xlBuild([main, pay]);
+}
+
+/* ---------- Billing tab UI ---------- */
+const BILLING_HIDDEN_LOCS = new Set(['UTM-III']);   // location no longer in use
+function billingStyles(){ return STYLES.filter(s=> !BILLING_HIDDEN_LOCS.has(locKey(s.line))); }
+function billingFilteredStyles(){
+  return billingStyles().filter(s=> billingLoc==='ALL' || locKey(s.line)===billingLoc);
+}
+function billingUpdateCount(){
+  const n = [...BILLING_SEL].filter(k=> billingStyles().some(s=>styleKey(s)===k)).length;
+  document.getElementById('billingCount').textContent = n ? `${n} style${n>1?'s':''} selected` : 'No styles selected';
+}
+function renderBilling(){
+  const locs = [...new Set(billingStyles().map(s=>locKey(s.line)))].sort();
+  if(billingLoc!=='ALL' && !locs.includes(billingLoc)) billingLoc = 'ALL';
+  document.getElementById('billingLocChips').innerHTML = ['ALL', ...locs].map(l=>
+    `<button class="chip-btn ${l===billingLoc?'active':''}" data-bloc="${escHtml(l)}">${l==='ALL'?'All locations':escHtml(l)}</button>`).join('');
+  const cfgRows = locs.map(l=>{
+    const c = cfgGet(l);
+    return `<tr><td>${escHtml(l)}</td>${['cutting','finishing','kaj'].map(r=>`<td><input class="cfg-in" data-loc="${escHtml(l)}" data-role="${r}" value="${escHtml(c[r])}" placeholder="not set"></td>`).join('')}</tr>`;
+  }).join('');
+  document.getElementById('billingCfg').innerHTML = `<div class="table-wrap" style="margin-top:12px;"><table style="min-width:520px;"><thead><tr><th>Location</th><th>Cutting contractor</th><th>Finishing contractor</th><th>Kaj &amp; Button contractor</th></tr></thead><tbody>${cfgRows}</tbody></table></div>`;
+  const head = `<thead><tr><th style="width:34px;"></th><th>Style</th><th>Colour</th><th>Category</th><th>Location</th><th>Stage</th><th class="num">Cut</th><th class="num">Sewn out</th><th class="num">QC</th></tr></thead>`;
+  const body = billingFilteredStyles().map(s=>{
+    const k = styleKey(s);
+    return `<tr data-key="${escHtml(k)}"><td><input type="checkbox" data-bsel="${escHtml(k)}" ${BILLING_SEL.has(k)?'checked':''}></td>
+      <td class="tabular">${escHtml(s.style)}</td><td>${escHtml(s.color)}</td><td>${escHtml(s.category)}</td><td>${escHtml(s.line)}</td>
+      <td>${s.status==='new'?'Not started':'In '+escHtml(s.stage.name)}</td>
+      <td class="num">${fmt(s.cutting)}</td><td class="num">${fmt(s.sewing)}</td><td class="num">${fmt(s.qcQty)}</td></tr>`;
+  }).join('');
+  document.getElementById('billingTable').innerHTML = head + `<tbody>${body || '<tr><td colspan="9">No styles.</td></tr>'}</tbody>`;
+  applySearch('billingSearch', 'billingTable');
+  billingUpdateCount();
+}
+(function wireBilling(){
+  const $ = id => document.getElementById(id);
+  $('billingMonth').value = new Date().toLocaleString('en-IN', { month:'long', year:'numeric' });
+  $('billingLocChips').addEventListener('click', e=>{ const b = e.target.closest('button[data-bloc]'); if(!b) return; billingLoc = b.dataset.bloc; renderBilling(); });
+  $('billingTable').addEventListener('change', e=>{
+    const cb = e.target.closest('input[data-bsel]'); if(!cb) return;
+    if(cb.checked) BILLING_SEL.add(cb.dataset.bsel); else BILLING_SEL.delete(cb.dataset.bsel);
+    billingUpdateCount();
+  });
+  $('billingSelVisible').addEventListener('click', ()=>{
+    document.querySelectorAll('#billingTable tbody tr[data-key]:not([hidden])').forEach(tr=> BILLING_SEL.add(tr.dataset.key));
+    renderBilling();
+  });
+  $('billingClear').addEventListener('click', ()=>{ BILLING_SEL.clear(); renderBilling(); });
+  $('billingCfg').addEventListener('change', e=>{
+    const inp = e.target.closest('input[data-loc]'); if(!inp) return;
+    const loc = inp.dataset.loc, c = {};
+    document.querySelectorAll('#billingCfg input[data-loc]').forEach(i=>{ if(i.dataset.loc===loc) c[i.dataset.role] = i.value.trim().toUpperCase(); });
+    const cur = cfgGet(loc);
+    cfgSave(loc, { cutting:c.cutting||cur.cutting, finishing:c.finishing||cur.finishing, kaj:c.kaj||cur.kaj });
+    showToast(`Saved contractors for ${loc}`);
+  });
+  wireTableSearch('billingSearch', 'billingTable');
+  $('billingGen').addEventListener('click', async ()=>{
+    const btn = $('billingGen'), label = btn.textContent;
+    const sel = billingStyles().filter(s=>BILLING_SEL.has(styleKey(s)));
+    if(!sel.length){ showToast('Tick at least one style first.', true); return; }
+    btn.disabled = true; btn.textContent = 'Preparing…';
+    try{
+      let plan = billingPlan(sel);
+      if(Object.keys(plan.missCfg).length || Object.keys(plan.missRates).length){
+        if(!(await billingAskMissing(plan))) return;
+        plan = billingPlan(sel);
+      }
+      if(!plan.lines.length){ showToast('None of the selected styles has any cutting, sewing, QC or Kaj&Btn quantity yet.', true); return; }
+      const month = $('billingMonth').value.trim();
+      const blob = await buildBillingBlob(plan.lines, month);
+      const name = `Billing sheet - ${(month||'draft').replace(/[\\/:*?"<>|]+/g,'-')}.xlsx`;
+      const url = URL.createObjectURL(blob), a = document.createElement('a');
+      a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(()=> URL.revokeObjectURL(url), 4000);
+      showToast(`Downloaded ${name} · ${plan.lines.length} lines` + (plan.empty.length ? ` · no quantity yet: ${plan.empty.slice(0,3).join(', ')}${plan.empty.length>3?'…':''}` : ''));
+    }catch(err){ console.error(err); showToast(err.message || String(err), true); }
+    finally{ btn.disabled = false; btn.textContent = label; }
+  });
+})();
 
 function renderRecoTable(){
   const showAll = document.getElementById('recoShowAll').checked;
@@ -1731,6 +2138,7 @@ function renderAll(){
   renderLineFilters(); renderManpowerChart(); renderAttendanceTable();
   renderContractorKpis(); renderContractorGroups(); renderContractorTable();
   renderRecoTable();
+  renderBilling();
 }
 
 /* ============================================================
